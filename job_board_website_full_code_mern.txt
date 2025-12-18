@@ -1,0 +1,217 @@
+// ================= BACKEND =================
+// server.js
+const express = require('express');
+const mongoose = require('mongoose');
+const cors = require('cors');
+const dotenv = require('dotenv');
+const authRoutes = require('./routes/auth');
+const jobRoutes = require('./routes/jobs');
+const appRoutes = require('./routes/applications');
+
+dotenv.config();
+const app = express();
+app.use(cors());
+app.use(express.json());
+app.use('/uploads', express.static('uploads'));
+
+mongoose.connect(process.env.MONGO_URI).then(()=>console.log('DB Connected'));
+
+app.use('/api/auth', authRoutes);
+app.use('/api/jobs', jobRoutes);
+app.use('/api/applications', appRoutes);
+
+app.listen(5000, ()=>console.log('Server running'));
+
+// models/User.js
+const { Schema, model } = require('mongoose');
+const bcrypt = require('bcryptjs');
+
+const userSchema = new Schema({
+  name: String,
+  email: { type: String, unique: true },
+  password: String,
+  role: { type: String, enum: ['employer','candidate'] }
+});
+
+userSchema.pre('save', async function(){
+  this.password = await bcrypt.hash(this.password,10);
+});
+
+module.exports = model('User', userSchema);
+
+// models/Job.js
+const jobSchema = new Schema({
+  title: String,
+  company: String,
+  location: String,
+  description: String,
+  createdBy: { type: Schema.Types.ObjectId, ref:'User' }
+},{timestamps:true});
+
+module.exports = model('Job', jobSchema);
+
+// models/Application.js
+const applicationSchema = new Schema({
+  job: { type: Schema.Types.ObjectId, ref:'Job' },
+  candidate: { type: Schema.Types.ObjectId, ref:'User' },
+  resume: String
+},{timestamps:true});
+
+module.exports = model('Application', applicationSchema);
+
+// middleware/auth.js
+const jwt = require('jsonwebtoken');
+module.exports = (req,res,next)=>{
+  const token = req.headers.authorization;
+  if(!token) return res.sendStatus(401);
+  req.user = jwt.verify(token, process.env.JWT_SECRET);
+  next();
+};
+
+// routes/auth.js
+const router = require('express').Router();
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
+const User = require('../models/User');
+
+router.post('/register', async(req,res)=>{
+  const user = await User.create(req.body);
+  res.json(user);
+});
+
+router.post('/login', async(req,res)=>{
+  const user = await User.findOne({email:req.body.email});
+  if(!user) return res.sendStatus(401);
+  const ok = await bcrypt.compare(req.body.password, user.password);
+  if(!ok) return res.sendStatus(401);
+  const token = jwt.sign({id:user._id, role:user.role}, process.env.JWT_SECRET);
+  res.json({token});
+});
+
+module.exports = router;
+
+// routes/jobs.js
+const router = require('express').Router();
+const Job = require('../models/Job');
+const auth = require('../middleware/auth');
+
+router.get('/', async(req,res)=>{
+  const q = req.query.search;
+  const jobs = q ? await Job.find({title:new RegExp(q,'i')}) : await Job.find();
+  res.json(jobs);
+});
+
+router.get('/:id', async(req,res)=>{
+  res.json(await Job.findById(req.params.id));
+});
+
+router.post('/', auth, async(req,res)=>{
+  res.json(await Job.create({...req.body, createdBy:req.user.id}));
+});
+
+module.exports = router;
+
+// routes/applications.js
+const router = require('express').Router();
+const multer = require('multer');
+const Application = require('../models/Application');
+const auth = require('../middleware/auth');
+
+const upload = multer({dest:'uploads/'});
+
+router.post('/:jobId', auth, upload.single('resume'), async(req,res)=>{
+  res.json(await Application.create({
+    job:req.params.jobId,
+    candidate:req.user.id,
+    resume:req.file.filename
+  }));
+});
+
+module.exports = router;
+
+
+// ================= FRONTEND =================
+// src/main.jsx
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import App from './App';
+import { BrowserRouter } from 'react-router-dom';
+
+ReactDOM.createRoot(document.getElementById('root')).render(
+  <BrowserRouter><App/></BrowserRouter>
+);
+
+// src/App.jsx
+import { Routes, Route } from 'react-router-dom';
+import Home from './pages/Home';
+import Jobs from './pages/Jobs';
+import JobDetails from './pages/JobDetails';
+import Login from './pages/Login';
+
+export default function App(){
+  return (
+    <Routes>
+      <Route path='/' element={<Home/>}/>
+      <Route path='/jobs' element={<Jobs/>}/>
+      <Route path='/jobs/:id' element={<JobDetails/>}/>
+      <Route path='/login' element={<Login/>}/>
+    </Routes>
+  );
+}
+
+// src/pages/Home.jsx
+export default ()=> (
+  <div>
+    <h1>Job Board</h1>
+    <a href='/jobs'>Browse Jobs</a>
+  </div>
+);
+
+// src/pages/Jobs.jsx
+import axios from 'axios';
+import { useEffect, useState } from 'react';
+
+export default function Jobs(){
+  const [jobs,setJobs]=useState([]);
+  useEffect(()=>{axios.get('http://localhost:5000/api/jobs').then(r=>setJobs(r.data));},[]);
+  return jobs.map(j=>(
+    <div key={j._id}>
+      <a href={`/jobs/${j._id}`}>{j.title}</a>
+    </div>
+  ));
+}
+
+// src/pages/JobDetails.jsx
+import axios from 'axios';
+import { useParams } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+
+export default function JobDetails(){
+  const {id} = useParams();
+  const [job,setJob]=useState({});
+  useEffect(()=>{axios.get(`http://localhost:5000/api/jobs/${id}`).then(r=>setJob(r.data));},[]);
+  return (
+    <div>
+      <h2>{job.title}</h2>
+      <p>{job.description}</p>
+    </div>
+  );
+}
+
+// src/pages/Login.jsx
+import axios from 'axios';
+import { useState } from 'react';
+
+export default function Login(){
+  const [email,setEmail]=useState('');
+  const [password,setPassword]=useState('');
+  const login=()=>axios.post('http://localhost:5000/api/auth/login',{email,password})
+    .then(r=>localStorage.setItem('token',r.data.token));
+  return (
+    <div>
+      <input onChange={e=>setEmail(e.target.value)} placeholder='Email'/>
+      <input type='password' onChange={e=>setPassword(e.target.value)} placeholder='Password'/>
+      <button onClick={login}>Login</button>
+    </div>
+  );
+}

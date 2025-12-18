@@ -1,0 +1,217 @@
+// ================= BACKEND =================
+// server.js
+const express = require('express');
+const mongoose = require('mongoose');
+const cors = require('cors');
+const dotenv = require('dotenv');
+
+dotenv.config();
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+mongoose.connect(process.env.MONGO_URI).then(()=>console.log('DB Connected'));
+
+app.use('/api/auth', require('./routes/auth'));
+app.use('/api/quizzes', require('./routes/quizzes'));
+
+app.listen(5000, ()=>console.log('Server running'));
+
+// models/User.js
+const { Schema, model } = require('mongoose');
+const bcrypt = require('bcryptjs');
+
+const userSchema = new Schema({
+  name:String,
+  email:{type:String,unique:true},
+  password:String
+});
+
+userSchema.pre('save', async function(){
+  this.password = await bcrypt.hash(this.password,10);
+});
+
+module.exports = model('User', userSchema);
+
+// models/Quiz.js
+const quizSchema = new Schema({
+  title:String,
+  createdBy:{type:Schema.Types.ObjectId,ref:'User'},
+  questions:[{
+    question:String,
+    options:[String],
+    correctIndex:Number
+  }]
+},{timestamps:true});
+
+module.exports = model('Quiz', quizSchema);
+
+// middleware/auth.js
+const jwt = require('jsonwebtoken');
+module.exports=(req,res,next)=>{
+  const token=req.headers.authorization;
+  if(!token) return res.sendStatus(401);
+  req.user=jwt.verify(token,process.env.JWT_SECRET);
+  next();
+};
+
+// routes/auth.js
+const router=require('express').Router();
+const jwt=require('jsonwebtoken');
+const bcrypt=require('bcryptjs');
+const User=require('../models/User');
+
+router.post('/register',async(req,res)=>{
+  res.json(await User.create(req.body));
+});
+
+router.post('/login',async(req,res)=>{
+  const user=await User.findOne({email:req.body.email});
+  if(!user) return res.sendStatus(401);
+  const ok=await bcrypt.compare(req.body.password,user.password);
+  if(!ok) return res.sendStatus(401);
+  res.json({token:jwt.sign({id:user._id},process.env.JWT_SECRET)});
+});
+
+module.exports=router;
+
+// routes/quizzes.js
+const router=require('express').Router();
+const Quiz=require('../models/Quiz');
+const auth=require('../middleware/auth');
+
+router.get('/',async(req,res)=>{
+  res.json(await Quiz.find());
+});
+
+router.get('/:id',async(req,res)=>{
+  res.json(await Quiz.findById(req.params.id));
+});
+
+router.post('/',auth,async(req,res)=>{
+  res.json(await Quiz.create({...req.body,createdBy:req.user.id}));
+});
+
+module.exports=router;
+
+
+// ================= FRONTEND =================
+// src/main.jsx
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import App from './App';
+import { BrowserRouter } from 'react-router-dom';
+
+ReactDOM.createRoot(document.getElementById('root')).render(
+  <BrowserRouter><App/></BrowserRouter>
+);
+
+// src/App.jsx
+import { Routes,Route } from 'react-router-dom';
+import Home from './pages/Home';
+import QuizList from './pages/QuizList';
+import CreateQuiz from './pages/CreateQuiz';
+import TakeQuiz from './pages/TakeQuiz';
+import Login from './pages/Login';
+
+export default()=> (
+  <Routes>
+    <Route path='/' element={<Home/>}/>
+    <Route path='/quizzes' element={<QuizList/>}/>
+    <Route path='/create' element={<CreateQuiz/>}/>
+    <Route path='/quiz/:id' element={<TakeQuiz/>}/>
+    <Route path='/login' element={<Login/>}/>
+  </Routes>
+);
+
+// src/pages/Home.jsx
+export default()=> (
+  <div>
+    <h1>Online Quiz Maker</h1>
+    <a href='/create'>Create Quiz</a> | <a href='/quizzes'>Take Quiz</a>
+  </div>
+);
+
+// src/pages/QuizList.jsx
+import axios from 'axios';
+import { useEffect,useState } from 'react';
+
+export default()=>{
+  const [q,setQ]=useState([]);
+  useEffect(()=>{axios.get('http://localhost:5000/api/quizzes').then(r=>setQ(r.data));},[]);
+  return q.map(i=>(<div key={i._id}><a href={`/quiz/${i._id}`}>{i.title}</a></div>));
+};
+
+// src/pages/CreateQuiz.jsx
+import axios from 'axios';
+import { useState } from 'react';
+
+export default()=>{
+  const [title,setTitle]=useState('');
+  const [questions,setQuestions]=useState([]);
+
+  const addQuestion=()=>setQuestions([...questions,{question:'',options:['','','',''],correctIndex:0}]);
+
+  const save=()=>axios.post('http://localhost:5000/api/quizzes',{title,questions},{
+    headers:{authorization:localStorage.getItem('token')}
+  });
+
+  return (
+    <div>
+      <input placeholder='Quiz Title' onChange={e=>setTitle(e.target.value)}/>
+      <button onClick={addQuestion}>Add Question</button>
+      <button onClick={save}>Save Quiz</button>
+    </div>
+  );
+};
+
+// src/pages/TakeQuiz.jsx
+import axios from 'axios';
+import { useParams } from 'react-router-dom';
+import { useEffect,useState } from 'react';
+
+export default()=>{
+  const {id}=useParams();
+  const [quiz,setQuiz]=useState(null);
+  const [score,setScore]=useState(0);
+  const [idx,setIdx]=useState(0);
+
+  useEffect(()=>{axios.get(`http://localhost:5000/api/quizzes/${id}`).then(r=>setQuiz(r.data));},[]);
+
+  if(!quiz) return null;
+
+  const q=quiz.questions[idx];
+
+  const answer=i=>{
+    if(i===q.correctIndex) setScore(score+1);
+    setIdx(idx+1);
+  };
+
+  if(idx===quiz.questions.length)
+    return <h2>Score: {score}/{quiz.questions.length}</h2>;
+
+  return (
+    <div>
+      <h3>{q.question}</h3>
+      {q.options.map((o,i)=>(<button key={i} onClick={()=>answer(i)}>{o}</button>))}
+    </div>
+  );
+};
+
+// src/pages/Login.jsx
+import axios from 'axios';
+import { useState } from 'react';
+
+export default()=>{
+  const [email,setE]=useState('');
+  const [password,setP]=useState('');
+  const login=()=>axios.post('http://localhost:5000/api/auth/login',{email,password})
+    .then(r=>localStorage.setItem('token',r.data.token));
+  return (
+    <div>
+      <input onChange={e=>setE(e.target.value)} placeholder='Email'/>
+      <input type='password' onChange={e=>setP(e.target.value)} placeholder='Password'/>
+      <button onClick={login}>Login</button>
+    </div>
+  );
+};
